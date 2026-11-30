@@ -1,0 +1,20 @@
+=== 1. Generate input on GPFS ===
+=== 2. GPU Strong Scaling (1, 2, 4, 6 V100 GPUs on GPFS) ===
+CUDA_NMF ranks=1 F=2048 T=262144 K=64 iters=30
+io_read_s=0.835424 read_bw_GBs=2.571
+compute_s=0.373442 comm_s=0.010525 io_write_s=0.040603 total_loop_s=0.424583
+CUDA_NMF ranks=2 F=2048 T=262144 K=64 iters=30
+io_read_s=1.038165 read_bw_GBs=2.069
+compute_s=0.193652 comm_s=0.016093 io_write_s=0.085818 total_loop_s=0.295572
+CUDA_NMF ranks=4 F=2048 T=262144 K=64 iters=30
+io_read_s=0.823672 read_bw_GBs=2.607
+compute_s=0.094858 comm_s=0.025064 io_write_s=0.059658 total_loop_s=0.179587
+=== 3. CPU Baseline (6 POWER9 ranks on same problem) ===
+CPU_NMF ranks=4 F=2048 T=262144 K=64 iters=5
+io_read_s=0.810608 read_bw_GBs=2.649
+compute_s=91.597755 comm_s=0.003001 io_write_s=0.028612 total_loop_s=91.629371
+=== 4. NVMe vs GPFS I/O Comparison (6 GPUs) ===
+cp: cannot create regular file '/mnt/nvme/uid_11066/job_4940159/V_music.bin': No such file or directory
+CUDA_NMF ranks=4 F=2048 T=262144 K=64 iters=30
+io_read_s=0.002455 read_bw_GBs=874.671
+compute_s=0.102877 comm_s=0.015124 io_write_s=0.006051 total_loop_s=0.124057

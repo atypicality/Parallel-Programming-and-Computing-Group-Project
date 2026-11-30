@@ -1,0 +1,68 @@
+=== 1. Generate input on GPFS ===
+CUDA_NMF ranks=6 F=2048 T=262144 K=64 iters=1
+io_read_s=0.600297 read_bw_GBs=3.577
+compute_s=0.005503 comm_s=0.000694 io_write_s=0.000000 total_loop_s=0.006197
+=== 2. GPU Strong Scaling (1, 2, 4, 6 V100 GPUs on GPFS) ===
+CUDA_NMF ranks=1 F=2048 T=262144 K=64 iters=30
+io_read_s=0.509976 read_bw_GBs=4.211
+compute_s=0.368735 comm_s=0.004426 io_write_s=0.038662 total_loop_s=0.411826
+CUDA_NMF ranks=2 F=2048 T=262144 K=64 iters=30
+io_read_s=0.884277 read_bw_GBs=2.429
+compute_s=0.194928 comm_s=0.009323 io_write_s=0.066671 total_loop_s=0.270925
+CUDA_NMF ranks=4 F=2048 T=262144 K=64 iters=30
+io_read_s=0.660721 read_bw_GBs=3.250
+compute_s=0.095146 comm_s=0.024443 io_write_s=0.062386 total_loop_s=0.181978
+CUDA_NMF ranks=6 F=2048 T=262144 K=64 iters=30
+io_read_s=0.614213 read_bw_GBs=3.496
+compute_s=0.062624 comm_s=0.024614 io_write_s=0.052314 total_loop_s=0.139556
+=== 3. CPU Baseline (6 POWER9 ranks on same problem) ===
+CPU_NMF ranks=6 F=2048 T=262144 K=64 iters=5
+io_read_s=0.644272 read_bw_GBs=3.333
+compute_s=46.951180 comm_s=0.022440 io_write_s=0.027402 total_loop_s=47.001022
+=== 4. NVMe vs GPFS I/O Comparison (6 GPUs) ===
+CUDA_NMF ranks=6 F=2048 T=262144 K=64 iters=30
+io_read_s=0.667630 read_bw_GBs=3.217
+compute_s=0.071809 comm_s=0.015209 io_write_s=0.062108 total_loop_s=0.149130
+[PCPHlngd@dcsfen01 nmf_project]$
+
+
+6-GPU + NVMe Benchmark Results ($F=2048, T=262144, K=64$, ~2.15 GB)
+Run			Ranks	Iters	Read BW (GB/s)	Compute (s)	Comm (s)	Write (s)	Total Loop (s)	Compute Speedup (vs 1 GPU)
+GPU (1× V100, GPFS)	1	30	4.211		0.3687		0.0044		0.0387		0.4118		1.00×	
+GPU (2× V100, GPFS)	2	30	2.429		0.1949		0.0093		0.0667		0.2709		1.89×
+GPU (4× V100, GPFS)	4	30	3.250		0.0951		0.0244		0.0624		0.1820		3.88×
+GPU (6× V100, GPFS)	6	30	3.496		0.0626		0.0246		0.0523		0.1396		5.89×
+GPU (6× V100, NVMe)	6	30	3.217		0.0718		0.0152		0.0621		0.1491		—
+CPU (6× POWER9, GPFS)	6	5	3.333		46.9512		0.0224		0.0274		47.0010		—
+
+
+=== 1. Generate input on GPFS ===
+=== 2. GPU Strong Scaling (1, 2, 4, 6 V100 GPUs on GPFS) ===
+CUDA_NMF ranks=1 F=2048 T=262144 K=64 iters=30
+io_read_s=0.835424 read_bw_GBs=2.571
+compute_s=0.373442 comm_s=0.010525 io_write_s=0.040603 total_loop_s=0.424583
+CUDA_NMF ranks=2 F=2048 T=262144 K=64 iters=30
+io_read_s=1.038165 read_bw_GBs=2.069
+compute_s=0.193652 comm_s=0.016093 io_write_s=0.085818 total_loop_s=0.295572
+CUDA_NMF ranks=4 F=2048 T=262144 K=64 iters=30
+io_read_s=0.823672 read_bw_GBs=2.607
+compute_s=0.094858 comm_s=0.025064 io_write_s=0.059658 total_loop_s=0.179587
+=== 3. CPU Baseline (6 POWER9 ranks on same problem) ===
+CPU_NMF ranks=4 F=2048 T=262144 K=64 iters=5
+io_read_s=0.810608 read_bw_GBs=2.649
+compute_s=91.597755 comm_s=0.003001 io_write_s=0.028612 total_loop_s=91.629371
+=== 4. NVMe vs GPFS I/O Comparison (6 GPUs) ===
+cp: cannot create regular file '/mnt/nvme/uid_11066/job_4940159/V_music.bin': No such file or directory
+CUDA_NMF ranks=4 F=2048 T=262144 K=64 iters=30
+io_read_s=0.002455 read_bw_GBs=874.671
+compute_s=0.102877 comm_s=0.015124 io_write_s=0.006051 total_loop_s=0.124057
+
+
+Real Music Benchmark Results ($F=2048, T=262144, K=64$)
+Run		Ranks	Iters	Read BW (GB/s)		Compute (s)	Comm (s)	Total Loop (s)	Per-Iter Compute (ms)	Compute Speedup (vs 1 GPU)
+GPU (1× V100)	1	30	2.571			0.3734		0.0105		0.4246		12.45			1.00×
+GPU (2× V100)	2	30	2.069			0.1937		0.0161		0.2956		6.46			1.93×
+GPU (4× V100)	4	30	2.607			0.0949		0.0251		0.1796		3.16			3.94×
+CPU (4× POWER9)	4	5	2.649			91.5978		0.0030		91.6294		18,319.55		—
+
+
