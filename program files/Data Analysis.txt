@@ -65,4 +65,104 @@ GPU (2× V100)	2	30	2.069			0.1937		0.0161		0.2956		6.46			1.93×
 GPU (4× V100)	4	30	2.607			0.0949		0.0251		0.1796		3.16			3.94×
 CPU (4× POWER9)	4	5	2.649			91.5978		0.0030		91.6294		18,319.55		—
 
+SONGS USED:
+brahms.wav — Brahms, Hungarian Dance No. 5 (string orchestra)
+choice.wav — admiralbob77, Choice (drum & bass)
+nutcracker.wav — Tchaikovsky, Dance of the Sugar Plum Fairy (Kevin MacLeod)
+pistachio.wav — Lena Orsa, Pistachio Ice Cream Ragtime (piano ragtime)
+vibeace.wav — Kevin MacLeod, Vibe Ace (jazz vibraphone/piano/bass)
+
+the first 1,000 time frames (~23 seconds of audio) come from brahms.wav specifically, since prepare_data.py loads files in alphabetical order.***
+
+Example Notes:
+========================================================================
+PROJECT OVERVIEW: DISTRIBUTED MPI + CUDA NMF FOR MUSIC SPECTROGRAMS
+========================================================================
+Goal:
+Factorize a corpus-scale audio magnitude spectrogram V (F=2048 frequency
+bins x T=262144 time frames, ~2.15 GB float32) into two non-negative
+matrices W (2048 x 64 spectral dictionary) and H (64 x 262144 time
+activations) using multiplicative-update NMF (V ≈ W * H).
+
+How the Parallel Implementation Works:
+1. 1D Time-Axis Partitioning (MPI):
+   - V and H are split column-wise along the time dimension (T) across
+     MPI ranks (each rank owns T/P columns).
+   - Every rank keeps a replicated copy of the small dictionary W
+     (2048 x 64, ~512 KB).
+2. Hybrid GPU Acceleration (CUDA + cuBLAS):
+   - Each MPI rank binds to one NVIDIA V100 GPU on AiMOS.
+   - Heavy matrix multiplications run via cuBLAS; element-wise
+     multiplicative updates run in custom CUDA kernels.
+   - Each iteration updates H locally, then uses MPI_Allreduce to sum
+     the partial numerator/denominator matrices and update W globally.
+3. Parallel I/O (MPI-IO):
+   - Collective MPI-IO reads each rank's slice of V directly from GPFS
+     or local node NVMe and writes 64 MB H checkpoints at iterations
+     15 and 30 (iteration 5 for CPU).
+4. Verification:
+   - Compared 1-GPU vs. 4-GPU H checkpoints on real music to confirm
+     no NaNs, strict non-negativity (H >= 0), and parallel consistency.
+   - Plotted log(1 + H) activations over the first 1,000 frames (~23 s
+     of Brahms' Hungarian Dance No. 5) to verify musical structure.
+
+Key Takeaways from Our Runs:
+- GPU Strong Scaling: 5.89x compute speedup on 6 V100s (98% efficiency)
+  on synthetic data; 3.94x on 4 V100s (98.4% efficiency) on real music.
+- GPU vs. CPU Speedup: ~4,500x faster compute per iteration on 6 V100s
+  vs. 6 POWER9 CPU ranks (2.09 ms/iter vs. 9,390 ms/iter), and ~5,800x
+  on 4 V100s vs. 4 POWER9 ranks on real music.
+- GPFS vs. NVMe I/O: Both delivered ~3.2–3.5 GB/s on a single 6-GPU
+  node for this 2.15 GB workload (GPFS stays competitive on a single
+  node due to caching and lack of multi-node contention).
+- Note on Real-Music Job (4940159): Run on a 4-GPU node without NVMe
+  GRES, so Section 4 (NVMe copy) failed and is excluded from the table.
+
+========================================================================
+REPOSITORY FILE GUIDE
+========================================================================
+program files/
+- clockcycle.h
+  POWER9 hardware cycle counter helper (512 MHz on AiMOS) used for
+  high-resolution timing of compute, MPI communication, and I/O.
+- nmf_cpu.c
+  MPI-only CPU baseline running multiplicative-update NMF on POWER9
+  CPUs with collective MPI-IO and MPI_Allreduce.
+- nmf_cuda.cu
+  Hybrid MPI + CUDA GPU solver (1 V100 per MPI rank) using cuBLAS
+  GEMMs, custom CUDA update kernels, MPI_Allreduce, and collective
+  MPI-IO.
+- Makefile
+  Build script for compiling nmf_cpu (mpicc) and nmf_cuda (nvcc +
+  Spectrum MPI + cuBLAS) on AiMOS (dcsfen01).
+- prepare_data.py
+  Local Python preprocessing script (librosa + numpy) that converts
+  .wav/.mp3 audio into a (2048 x 262144) float32 STFT magnitude
+  spectrogram binary (V_music.bin).
+- run_aimos.sh
+  Slurm batch script for the AiMOS el8 partition running synthetic
+  generation, 1/2/4/6-GPU strong scaling, the POWER9 CPU baseline,
+  and the 6-GPU NVMe vs. GPFS I/O benchmark.
+- V_music.bin (gitignored, 2.15 GB)
+  Real-audio spectrogram generated locally from 5 librosa Creative
+  Commons tracks (brahms, choice, nutcracker, pistachio, vibeace)
+  concatenated and tiled to 262,144 time frames.
+- Data Analysis.txt
+  This file: project notes, file guide, raw Slurm outputs, and
+  formatted benchmark summary tables.
+
+results/
+- nmf_bench_4940135.out
+  Raw AiMOS Slurm output for the 6-GPU + NVMe synthetic benchmark
+  (V_strong.bin, 2.15 GB).
+- nmf_bench_4940159.out
+  Raw AiMOS Slurm output for the 4-GPU real-music benchmark
+  (V_music.bin, 2.15 GB).
+- ckpt_gpu_1_H.0030.bin & ckpt_gpu_4_H.0030.bin (gitignored, 64 MB each)
+  Iteration-30 activation matrix (H) checkpoints from the 1-GPU and
+  4-GPU real-music runs used to verify numerical correctness.
+- nmf_activations.png
+  Heatmap of log(1 + H) across all 64 NMF components for the first
+  1,000 time frames (~23 s of brahms.wav) from the 4-GPU run.
+
 
