@@ -250,6 +250,16 @@ int main(int argc, char **argv) {
     uint64_t total_ticks = clock_now() - loop_start;
 
     if (rank == 0) {
+        /* Save final dictionary matrix W next to the H checkpoints */
+        CUDA_CHECK(cudaMemcpy(h_w, d_w, w_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        char w_filename[1024];
+        snprintf(w_filename, sizeof(w_filename), "%s_W.bin", output);
+        FILE *fw = fopen(w_filename, "wb");
+        if (fw) {
+            fwrite(h_w, sizeof(float), w_elems, fw);
+            fclose(fw);
+        }
+
         double v_gb = ((double)f * (double)t * sizeof(float)) / 1e9;
         double rd_s = ticks_to_sec(io_read_ticks);
         printf("CUDA_NMF ranks=%d F=%d T=%d K=%d iters=%d\n", ranks, f, t, k, iterations);
