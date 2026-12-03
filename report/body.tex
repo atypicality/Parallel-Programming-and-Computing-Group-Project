@@ -1,0 +1,222 @@
+\section{Introduction}
+Decomposing recorded music into its constituent sounds is a basic task in audio analysis: which pitches, chords and instrument timbres are present, and when does each one play? Non-negative matrix factorization (NMF) answers this by approximating a magnitude spectrogram $V\in\mathbb{R}_{\ge 0}^{F\times T}$ (frequency bins by time frames) as $V\approx WH$. The columns of $W\in\mathbb{R}_{\ge 0}^{F\times K}$ form a dictionary of $K$ spectral patterns, and the rows of $H\in\mathbb{R}_{\ge 0}^{K\times T}$ say when each pattern is active~\cite{lee1999,fevotte2009}. Because all entries are non-negative, the patterns add up like sounds do, which is why NMF is a standard tool for music analysis and source separation~\cite{fevotte2009,schulze2023}.
+
+Corpus-scale spectrograms are large. A matrix with 2048 frequency bins and $2^{18}$ frames already occupies 2.15~GB in single precision, and a one-million-frame matrix takes about 8~GB. Each multiplicative-update iteration reads all of $V$ twice. The problem is therefore a good fit for a GPU cluster, but it is also tightly coupled: every iteration ends in a global reduction, so the speedup depends on how well communication and I/O are controlled and not just on raw GEMM speed.
+
+This report describes the design, implementation and measurement of a distributed hybrid MPI+CUDA NMF solver on AiMOS, an IBM POWER9 system with NVIDIA V100 GPUs. We make four contributions:
+\begin{itemize}
+\item a column-partitioned multiplicative-update NMF with one MPI rank per GPU, cuBLAS GEMMs, a host-staged \texttt{MPI\_Allreduce} for the dictionary update, and collective MPI-IO for input and checkpoints;
+\item an MPI-only POWER9 baseline with the same structure, so that CPU and GPU runs differ only in the compute kernels;
+\item a cycle-counter instrumentation that separates compute, communication, read and write time; and
+\item a strong-scaling study on one 6-GPU node with synthetic and real music input, a per-phase overhead breakdown, and a GPU-versus-CPU comparison.
+\end{itemize}
+Multi-node strong scaling and weak scaling are part of the original plan but were not measured; Section~\ref{sec:weak} states what is missing and how we would measure it.
+
+\section{Related Work}
+\textbf{NMF and music.} Lee and Seung introduced NMF and the multiplicative update rules we use~\cite{lee1999}. F\'evotte et al.\ applied NMF with the Itakura--Saito divergence to music analysis~\cite{fevotte2009}, and more recent work builds differentiable parametric source models for unsupervised music source separation~\cite{schulze2023}. The Free Music Archive dataset~\cite{fma2017} is a large public corpus for this kind of study. These works concentrate on the model; our focus is the parallel execution of the underlying factorization.
+
+\textbf{Parallel NMF.} Kannan, Ballard and Park give a high-performance distributed NMF that reduces communication by partitioning the matrix over a processor grid, and package it in the MPI-FAUN framework~\cite{kannan2016,kannan2018}. NMF-mGPU runs NMF on multi-GPU systems~\cite{mejia2015}, and Soh et al.\ accelerate constrained sparse tensor factorization on massively parallel architectures~\cite{soh2024}. We use the simplest member of this family, a one-dimensional partition along time, because $K$ is small and the only data that must be shared is the $F\times K$ dictionary and a $K\times K$ Gram matrix. A two-dimensional grid would matter at larger rank counts, and we discuss it as future work.
+
+\textbf{Parallel I/O.} Thakur et al.\ describe data sieving and two-phase collective I/O in ROMIO~\cite{thakur1998}. Our rank-local slices of a row-major matrix are non-contiguous in the file, which is the access pattern these techniques target. Kogiou et al.\ study how storage configuration affects diverse workloads~\cite{kogiou2024}, which motivates our comparison of GPFS and node-local NVMe.
+
+\section{Parallel Algorithm and Implementation}
+\subsection{Multiplicative-update NMF}
+With the Frobenius-norm objective, the updates are
+\begin{equation}
+H\leftarrow H\odot\frac{W^{T}V}{W^{T}WH},\qquad
+W\leftarrow W\odot\frac{VH^{T}}{WHH^{T}},
+\label{eq:mu}
+\end{equation}
+where $\odot$ and the fraction are element-wise. Denominators are clamped below at $10^{-8}$. The two products with $V$ ($W^{T}V$ and $VH^{T}$) cost $2FKT$ floating-point operations each and dominate every iteration. All other products involve only $K\times K$, $F\times K$ or $K\times T$ matrices.
+
+\subsection{Data decomposition}
+$V$ and $H$ are split by columns across $P$ MPI ranks. Rank $p$ owns $T_p\approx T/P$ consecutive frames (the first $T \bmod P$ ranks get one extra), holding $V_p\in\mathbb{R}^{F\times T_p}$ and $H_p\in\mathbb{R}^{K\times T_p}$. The dictionary $W$ is replicated on every rank. The update of $H_p$ needs only $W$, $V_p$ and $H_p$, so it is entirely local. The update of $W$ needs sums over all frames, $V H^{T}=\sum_p V_pH_p^{T}$ and $HH^{T}=\sum_p H_pH_p^{T}$, so each rank computes its partial sums and the ranks combine them with two all-reduce operations per iteration. Their payload is $FK+K^2$ floats, about 0.54~MB, independent of $T$ and $P$.
+
+\subsection{Per-rank algorithm}
+Algorithm~\ref{alg:nmf} shows the loop executed by each rank. Lines 3--7 use only local data. The GPU version keeps $V_p$, $H_p$, $W$ and all temporaries resident in device memory.
+\begin{algorithm}[t]
+\caption{Distributed NMF iteration on rank $p$ of $P$}
+\label{alg:nmf}
+\begin{algorithmic}[1]
+\STATE read $V_p$ with collective MPI-IO; initialize $W$, $H_p$
+\FOR{$it=1$ \TO $N$}
+\STATE $N_H \leftarrow W^{T}V_p$ \hfill \COMMENT{GEMM, $2FKT_p$ flops}
+\STATE $G_W \leftarrow W^{T}W$;\; $D_H \leftarrow G_W H_p$
+\STATE $H_p \leftarrow H_p \odot N_H / \max(D_H,\epsilon)$ \hfill \COMMENT{CUDA kernel}
+\STATE $A_p \leftarrow V_pH_p^{T}$ \hfill \COMMENT{GEMM, $2FKT_p$ flops}
+\STATE $G_p \leftarrow H_pH_p^{T}$
+\STATE copy $A_p,G_p$ to host
+\STATE $A \leftarrow$ \texttt{MPI\_Allreduce}$(A_p,\text{SUM})$;\; $G \leftarrow$ \texttt{MPI\_Allreduce}$(G_p,\text{SUM})$
+\STATE copy $A,G$ to device
+\STATE $W \leftarrow W \odot A / \max(WG,\epsilon)$ \hfill \COMMENT{GEMM + kernel}
+\IF{$it \bmod c = 0$ \OR $it=N$}
+\STATE write $H_p$ checkpoint with collective MPI-IO
+\ENDIF
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{CUDA and cuBLAS}
+Each rank discovers its node-local rank with \texttt{MPI\_Comm\_split\_type} and binds to GPU \texttt{local\_rank \% num\_gpus}. The five matrix products use \texttt{cublasSgemm}. Because the matrices are stored row-major, each call is posed to cuBLAS with transposed operands rather than copying data. The element-wise update is a custom kernel with 256 threads per block. At six ranks each GPU holds about 360~MB of $V$, far below the 32~GB of HBM, so no out-of-core handling is needed.
+
+\subsection{MPI and MPI-IO}
+The reduction buffers are staged through host memory: each iteration copies $A_p$ and $G_p$ to the host, calls \texttt{MPI\_Allreduce} on host buffers, and copies the results back. We did not use CUDA-aware MPI. For I/O, each rank builds a file view with \texttt{MPI\_Type\_create\_subarray} that selects its columns of the row-major $F\times T$ matrix, then calls the collective \texttt{MPI\_File\_read\_all}. Checkpoints of $H$ ($K\times T$, 67~MB) are written the same way with \texttt{MPI\_File\_write\_all}. A \texttt{--generate} option creates a synthetic input through the same collective path.
+
+\subsection{CPU baseline and timing}
+\texttt{nmf\_cpu.c} implements Algorithm~\ref{alg:nmf} with the same decomposition, Allreduce calls and MPI-IO, but with straightforward triple-loop C code for every product and no BLAS. Every phase is timed with the POWER9 time-base register (512~MHz) read through \texttt{clock\_now()}: \emph{io\_read} for the collective input read, \emph{compute} for GEMMs and kernels (ending in \texttt{cudaDeviceSynchronize} on the GPU), \emph{comm} for device-to-host copies, both Allreduce calls and host-to-device copies, and \emph{io\_write} for the checkpoint copy and collective write. \emph{Total loop} is the sum of the last three. The reads happen before the loop and are reported separately.
+
+\subsection{Input data}
+Synthetic input is generated by a closed-form formula. Real input is built by \texttt{prepare\_data.py}: five Creative Commons tracks (Brahms, a drum-and-bass piece, Tchaikovsky, a piano rag, a jazz piece) are loaded at 22.05~kHz mono, transformed by an STFT with 4094-point windows (2048 bins) and hop 512, concatenated alphabetically, and tiled to 262{,}144 frames (about 100 minutes of audio, of which only the five tracks are distinct). Both inputs are 2.15~GB.
+
+\section{Experimental Setup}
+All runs use AiMOS: IBM POWER9 CPUs, up to six NVIDIA V100 (32~GB) GPUs per node, GPFS scratch storage and a node-local NVMe drive, with Spectrum MPI and CUDA; the GPU code is compiled with \texttt{-O3 -arch=sm\_70}. Two single-node jobs were run (Table~\ref{tab:jobs}), each configuration once. Every run uses $F=2048$, $T=262{,}144$ and $K=64$ (about 2.15~GB of $V$). GPU runs perform 30 iterations with checkpoints at iterations 15 and 30. CPU runs perform 5 iterations because of their cost, and are compared per iteration.
+\begin{table}[t]
+\caption{Benchmark jobs.}
+\label{tab:jobs}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Job & Input & Node & Configurations\\
+\midrule
+4940135 & synthetic & 6 GPUs, NVMe & 1/2/4/6 GPUs, 6 CPU ranks, 6 GPUs on NVMe\\
+4940159 & real music & 4 GPUs & 1/2/4 GPUs, 4 CPU ranks\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Strong Scaling Results}
+Strong scaling keeps the problem fixed and increases the number of GPUs. Table~\ref{tab:strong} and Figure~\ref{fig:speedup} give the results. Compute scales almost linearly: $5.89\times$ on six GPUs (98.1\% efficiency) on synthetic input, and $3.94\times$ on four GPUs (98.4\%) on real music. The full loop, which also includes communication and two checkpoint writes, reaches only $2.95\times$ on six GPUs, so it falls well below ideal.
+\begin{table*}[t]
+\caption{Strong scaling, 30 iterations, $F=2048$, $T=262{,}144$, $K=64$. Times in seconds. Speedups are relative to one GPU of the same job. ``Compute+comm'' excludes the two checkpoint writes. Efficiency is compute speedup divided by the number of GPUs.}
+\label{tab:strong}
+\small
+\begin{tabular}{@{}llrrrrrrrrr@{}}
+\toprule
+Input & GPUs & Compute & ms/iter & Comm & Write & Total loop & Compute speedup & Eff. & Loop speedup & Compute+comm speedup\\
+\midrule
+synthetic & 1 & 0.3687 & 12.29 & 0.0044 & 0.0387 & 0.4118 & 1.00$\times$ & 100\% & 1.00$\times$ & 1.00$\times$\\
+synthetic & 2 & 0.1949 & 6.50 & 0.0093 & 0.0667 & 0.2709 & 1.89$\times$ & 94.6\% & 1.52$\times$ & 1.83$\times$\\
+synthetic & 4 & 0.0951 & 3.17 & 0.0244 & 0.0624 & 0.1820 & 3.88$\times$ & 96.9\% & 2.26$\times$ & 3.12$\times$\\
+synthetic & 6 & 0.0626 & 2.09 & 0.0246 & 0.0523 & 0.1396 & 5.89$\times$ & 98.1\% & 2.95$\times$ & 4.28$\times$\\
+\midrule
+real & 1 & 0.3734 & 12.45 & 0.0105 & 0.0406 & 0.4246 & 1.00$\times$ & 100\% & 1.00$\times$ & ---\\
+real & 2 & 0.1937 & 6.46 & 0.0161 & 0.0858 & 0.2956 & 1.93$\times$ & 96.4\% & 1.44$\times$ & ---\\
+real & 4 & 0.0949 & 3.16 & 0.0251 & 0.0597 & 0.1796 & 3.94$\times$ & 98.4\% & 2.36$\times$ & ---\\
+\bottomrule
+\end{tabular}
+\end{table*}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/strong_speedup.pdf}
+\caption{Strong-scaling speedup. Compute follows the ideal line closely; the total loop falls behind because communication and checkpoint writes do not scale.}
+\label{fig:speedup}
+\end{figure}
+
+Compute time is independent of the matrix values, and the two inputs agree within 1.3\% at one, two and four GPUs (for example 0.3734~s versus 0.3687~s on one GPU). The synthetic benchmark is therefore representative of the real workload for compute.
+
+\subsection{Overhead breakdown}
+Figure~\ref{fig:breakdown} splits the loop time into its three phases. Table~\ref{tab:share} converts this to shares and gives the communication-to-compute ratio. On one GPU, compute is 89.5\% of the loop. On six GPUs it is only 44.9\%, communication is 17.6\% and checkpoint writes are 37.5\%. Communication reaches 39\% of compute time at six GPUs.
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/breakdown.pdf}
+\caption{Loop time by phase, synthetic input. Compute shrinks with every added GPU; communication and writes do not.}
+\label{fig:breakdown}
+\end{figure}
+\begin{table}[t]
+\caption{Share of the total loop and communication-to-compute ratio (synthetic input).}
+\label{tab:share}
+\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+GPUs & Compute & Comm & Write & Comm / compute\\
+\midrule
+1 & 89.5\% & 1.1\% & 9.4\% & 1.2\%\\
+2 & 72.0\% & 3.4\% & 24.6\% & 4.8\%\\
+4 & 52.3\% & 13.4\% & 34.3\% & 25.7\%\\
+6 & 44.9\% & 17.6\% & 37.5\% & 39.3\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{CPU versus GPU}
+Table~\ref{tab:cpu} and Figure~\ref{fig:cpu} compare per-iteration compute time at equal rank counts. Six V100 GPUs take 2.09~ms per iteration against 9{,}390~ms for six POWER9 ranks (about $4{,}500\times$), and four GPUs take 3.16~ms against 18{,}320~ms for four CPU ranks on the real-music job (about $5{,}800\times$). A single GPU is already about $760\times$ faster than six CPU ranks. These ratios are much larger than typical GPU-over-CPU speedups because the CPU baseline is hand-written loops with no BLAS and no vectorization tuning, and it uses only a few of the node's cores. A tuned CPU library would narrow the gap by an amount these runs cannot tell us.
+\begin{table}[t]
+\caption{Per-iteration compute time, CPU versus GPU.}
+\label{tab:cpu}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Input & Ranks & CPU (ms) & GPU (ms) & CPU/GPU\\
+\midrule
+synthetic & 6 & 9{,}390 & 2.09 & $\approx$4{,}500$\times$\\
+real music & 4 & 18{,}320 & 3.16 & $\approx$5{,}800$\times$\\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/cpu_vs_gpu.pdf}
+\caption{Compute time per iteration (log scale), synthetic input.}
+\label{fig:cpu}
+\end{figure}
+
+\subsection{MPI-IO}
+Figure~\ref{fig:io} shows the collective read of the 2.15~GB input and the write time of the two 67~MB checkpoints. Read bandwidth ranges from 2.1 to 4.2~GB/s with no clear trend in the number of ranks: it is highest on one rank (4.21~GB/s), lowest on two ranks, and 3.50~GB/s on six. Each checkpoint write includes a device-to-host copy, and the two writes take 0.04 to 0.09~s. Reading the input from node-local NVMe (3.22~GB/s) and from GPFS (3.50~GB/s) on six GPUs are close. However, the two six-GPU runs did the same GPU work and their compute times differ by 15\% (0.0626~s versus 0.0718~s), so run-to-run variation at that scale is larger than the 8\% read difference. A single run per tier on one node does not show an NVMe advantage or disadvantage.
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/io.pdf}
+\caption{Collective MPI-IO on GPFS (and one NVMe run). Left: input read bandwidth. Right: time for the two checkpoint writes.}
+\label{fig:io}
+\end{figure}
+
+\section{Weak Scaling and Multi-Node Scaling}
+\label{sec:weak}
+Weak scaling grows the problem with the number of GPUs. We did not run it, and we also did not run any multi-node job; all results above are from a single node with fixed $T=262{,}144$. The planned design keeps $T_p=131{,}072$ frames (about 1.07~GB of $V$) per rank and sets $T=131{,}072\,P$ for $P=1$ to 6 on one node, then extends to several nodes. In that design the ideal curve is constant time per iteration. Because the Allreduce payload depends on $F$ and $K$ and not on $T$ (Section~3), the communication terms in Table~\ref{tab:strong} should carry over as an expectation, but we have no measurement to support it. Multi-node runs would also exercise the inter-node network, where host staging and the single Allreduce algorithm of the MPI library matter more.
+
+\section{Analysis}
+\textbf{Compute.} The two large GEMMs perform about $4FKT\approx1.4\times10^{11}$ floating-point operations per iteration, and the smaller products add about 3\%. At 12.3~ms per iteration on one GPU, this is roughly 11~TFLOP/s, around 70\% of the V100's 15.7~TFLOP/s single-precision peak (our estimate from the flop count and measured time). The one-GPU baseline is therefore already efficient, and the near-linear compute speedup is not an artifact of a slow baseline. The slightly lower efficiency at two GPUs (94.6\%) is within the run-to-run variation we observed.
+
+\textbf{Communication.} Each rank moves about 0.54~MB device to host, reduces 0.54~MB, and moves 0.54~MB back per iteration, regardless of $P$. With one rank there is no network cost, so the 0.15~ms per iteration measured at $P=1$ is host staging alone. At six ranks communication costs 0.82~ms per iteration. Total communication time over the 30 iterations rises from 4.4~ms to 24.6~ms as ranks grow from one to six, and is flat between four and six ranks. Because the timer starts after the compute synchronization, time waiting for the slowest rank is included. Since the payload does not shrink as GPUs are added, communication becomes a larger share as compute shrinks. Removing the host staging with CUDA-aware MPI or NCCL is the obvious next step, but it was not tested.
+
+\textbf{Checkpointing.} Writes cost a fixed two checkpoints per run, while compute and communication grow with the iteration count. Excluding the writes, the loop speedup at six GPUs is $4.28\times$ (last column of Table~\ref{tab:strong}), not $2.95\times$. Our 38\% write share at six GPUs therefore partly reflects the short 30-iteration run with a checkpoint every 15 iterations.
+
+\textbf{Reading.} The read happens once before the loop and is not part of the loop time. At 0.5 to 1.0~s it is larger than the whole six-GPU loop (0.14~s), so for short runs input is the dominant cost. This supports using collective I/O on fast storage and amortizing the read over many iterations.
+
+\section{Validation}
+According to our run notes, we compared the iteration-30 $H$ checkpoints from the one-GPU and four-GPU real-music runs and found no NaNs, strictly non-negative $H$, and consistent results across rank counts. The checkpoints are not stored in the repository, and the code does not compute $\|V-WH\|_F$ per iteration, so this check is not reproduced here. Figure~\ref{fig:act} shows $\log(1+H)$ for the 64 components over the first 1{,}000 frames (about 23~s of Brahms). The activations are sparse and repeat in regular pulses, as expected for a rhythmic dance piece, and the pattern changes around frame 600. Figure~\ref{fig:recon} compares the first 400 frames of $V$ with $WH$. The reconstruction keeps the low-frequency energy and the broadband change near frame 300 but smooths out the thin harmonic lines and most high-frequency detail, which is expected with $K=64$ components for 2048 bins after 30 iterations from a fixed initialization.
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/nmf_activations.png}
+\caption{Activations $H$ at iteration 30 (four V100 GPUs), first 1{,}000 frames.}
+\label{fig:act}
+\end{figure}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/nmf_comparison.png}
+\caption{Original spectrogram $V$ (left) and reconstruction $WH$ (right), first 400 frames.}
+\label{fig:recon}
+\end{figure}
+
+\section{Conclusions and Future Work}
+We built a distributed hybrid MPI+CUDA NMF solver for AiMOS with a column-partitioned multiplicative-update algorithm, cuBLAS compute, host-staged Allreduce, and collective MPI-IO, plus an MPI-only POWER9 baseline and cycle-counter instrumentation of every phase. On a single node, compute scales to $5.89\times$ on six V100 GPUs with 98\% efficiency, but the whole loop scales to $2.95\times$ because communication (18\% of loop time) and checkpoint writes (38\%) do not shrink. Per iteration, the GPU solver is about $4{,}500\times$ faster than the basic CPU baseline, a figure that mostly reflects the unoptimized baseline.
+
+The main gaps are: (1) weak scaling and multi-node strong scaling were not measured; (2) the NVMe-versus-GPFS comparison is a single run within noise, and the NVMe step of the real-music job failed because that node had no NVMe (the program also does not check MPI file return codes, so it printed a meaningless read time that we exclude); (3) each configuration ran once, so we have no error bars; (4) no reconstruction error is tracked per iteration; and (5) the CPU baseline is not tuned. Future work: run the weak-scaling and multi-node experiments, use CUDA-aware MPI or NCCL to remove host staging, overlap the Allreduce and checkpoint writes with compute, repeat runs for confidence intervals, test a two-dimensional process grid~\cite{kannan2016,kannan2018}, replace the CPU loops with a tuned BLAS, track $\|V-WH\|_F$, and scale to larger corpora such as the Free Music Archive~\cite{fma2017}.
+
+\section{Team Contributions}
+\textbf{} Dathan Lang: the MPI and CUDA solver, the CPU baseline, the data-preparation script, the Slurm script, the benchmark logs and the figures; Keira Ang: ran the AiMOS jobs and wrote the analysis. 
+
+\section*{Reproducibility}
+Source, Makefile (\texttt{make} builds \texttt{nmf\_cpu} and \texttt{nmf\_cuda}), Slurm script and raw logs are in the project repository. A run looks like \texttt{mpirun -np 6 ./nmf\_cuda --input V.bin --output ckpt --f 2048 --t 262144 --k 64 --iters 30 --checkpoint 15}, with \texttt{--generate} to create a synthetic input first.
+
+\begin{thebibliography}{10}
+\bibitem{fma2017} M.~Defferrard, K.~Benzi, P.~Vandergheynst, and X.~Bresson. FMA: A Dataset for Music Analysis. \emph{arXiv:1612.01840}, 2017.
+\bibitem{fevotte2009} C.~F\'evotte, N.~Bertin, and J.-L.~Durrieu. Nonnegative Matrix Factorization With the Itakura-Saito Divergence: With Application to Music Analysis. \emph{Neural Computation}, 21(3):793--830, 2009.
+\bibitem{kannan2016} R.~Kannan, G.~Ballard, and H.~Park. A High-Performance Parallel Algorithm for Nonnegative Matrix Factorization. \emph{ACM SIGPLAN Notices}, 51(8):1--11, 2016.
+\bibitem{kannan2018} R.~Kannan, G.~Ballard, and H.~Park. MPI-FAUN: An MPI-Based Framework for Alternating-Updating Nonnegative Matrix Factorization. \emph{IEEE Trans.\ Knowledge and Data Engineering}, 30(3):544--558, 2018.
+\bibitem{kogiou2024} O.~Kogiou, H.~Devarajan, C.~Wang, W.~Yu, and K.~Mohror. Understanding Highly Configurable Storage for Diverse Workloads. In \emph{IEEE CLUSTER Workshops}, pages 96--103, 2024.
+\bibitem{lee1999} D.~D.~Lee and H.~S.~Seung. Learning the Parts of Objects by Non-Negative Matrix Factorization. \emph{Nature}, 401(6755):788--791, 1999.
+\bibitem{mejia2015} E.~Mej\'ia-Roa, D.~Tabas-Madrid, J.~Setoain, C.~Garc\'ia, F.~Tirado, and A.~Pascual-Montano. NMF-mGPU: Non-Negative Matrix Factorization on Multi-GPU Systems. \emph{BMC Bioinformatics}, 16:43, 2015.
+\bibitem{schulze2023} K.~Schulze-Forster, G.~Richard, L.~Kelley, C.~S.~J.~Doire, and R.~Badeau. Unsupervised Music Source Separation Using Differentiable Parametric Source Models. \emph{IEEE/ACM Trans.\ Audio, Speech, and Language Processing}, 31:1276--1289, 2023.
+\bibitem{soh2024} Y.~Soh, R.~Kannan, P.~Sao, and J.~Choi. Accelerated Constrained Sparse Tensor Factorization on Massively Parallel Architectures. In \emph{Proc.\ 53rd Int.\ Conf.\ on Parallel Processing}, pages 107--116, 2024.
+\bibitem{thakur1998} R.~Thakur, W.~Gropp, and E.~Lusk. Data Sieving and Collective I/O in ROMIO. 1998.
+\end{thebibliography}
