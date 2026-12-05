@@ -203,7 +203,8 @@ We built a distributed hybrid MPI+CUDA NMF solver for AiMOS with a column-partit
 The main gaps are: (1) weak scaling and multi-node strong scaling were not measured; (2) the NVMe-versus-GPFS comparison is a single run within noise, and the NVMe step of the real-music job failed because that node had no NVMe (the program also does not check MPI file return codes, so it printed a meaningless read time that we exclude); (3) each configuration ran once, so we have no error bars; (4) no reconstruction error is tracked per iteration; and (5) the CPU baseline is not tuned. Future work: run the weak-scaling and multi-node experiments, use CUDA-aware MPI or NCCL to remove host staging, overlap the Allreduce and checkpoint writes with compute, repeat runs for confidence intervals, test a two-dimensional process grid~\cite{kannan2016,kannan2018}, replace the CPU loops with a tuned BLAS, track $\|V-WH\|_F$, and scale to larger corpora such as the Free Music Archive~\cite{fma2017}.
 
 \section{Team Contributions}
-\textbf{} Dathan Lang: the MPI and CUDA solver, the CPU baseline, the data-preparation script, the Slurm script, the benchmark logs and the figures; Keira Ang: ran the AiMOS jobs and wrote the analysis. 
+\textbf{Dathan Lang:} the MPI and CUDA solver, the CPU baseline, the data-preparation script, the Slurm script, the benchmark logs and the figures.
+\textbf{Keira Ang:} ran the AiMOS jobs and wrote the analysis.
 
 \section*{Reproducibility}
 Source, Makefile (\texttt{make} builds \texttt{nmf\_cpu} and \texttt{nmf\_cuda}), Slurm script and raw logs are in the project repository. A run looks like \texttt{mpirun -np 6 ./nmf\_cuda --input V.bin --output ckpt --f 2048 --t 262144 --k 64 --iters 30 --checkpoint 15}, with \texttt{--generate} to create a synthetic input first.
