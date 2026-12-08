@@ -172,7 +172,14 @@ Figure~\ref{fig:io} shows the collective read of the 2.15~GB input and the write
 
 \section{Weak Scaling and Multi-Node Scaling}
 \label{sec:weak}
-Weak scaling grows the problem with the number of GPUs while keeping 131{,}072 frames per GPU. The one-node measurements remain close to constant in compute time: 0.193~s for one GPU, 0.194~s for two, 0.178~s for four, and 0.175~s for six. Full-loop time grows from 0.213~s to 0.358~s because collective communication and checkpoint writes increase with rank count. The multi-node weak-scaling runs are similarly compute-stable: 0.203~s, 0.182~s, and 0.173~s for one, two, and four nodes, respectively, while the full loop is 0.221~s, 0.252~s, and 0.277~s. The corresponding weak efficiencies are 100\%, 73.6\%, and 79.5\% when measured end to end. These results show that arithmetic scales well while communication and storage traffic determine practical efficiency. For multi-node strong scaling at fixed $T=262{,}144$, compute decreases from 0.367~s on one node to 0.098~s on four nodes, a $3.75\times$ speedup and 93.7\% efficiency; the full loop decreases from 0.395~s to 0.185~s, only a $2.13\times$ speedup.
+Weak scaling grows the problem with the number of GPUs while keeping 131{,}072 frames per GPU. The one-node measurements remain close to constant in compute time: 0.193~s for one GPU, 0.194~s for two, 0.178~s for four, and 0.175~s for six. Full-loop time grows from 0.213~s to 0.358~s because collective communication and checkpoint writes increase with rank count. The multi-node weak-scaling runs are similarly compute-stable: 0.202~s, 0.182~s, and 0.173~s for one, two, and four nodes, respectively, while the full loop is 0.221~s, 0.252~s, and 0.277~s. The corresponding weak efficiencies are 100\%, 87.4\%, and 79.5\% when measured end to end. These results show that arithmetic scales well while communication and storage traffic determine practical efficiency. For multi-node strong scaling at fixed $T=262{,}144$, compute decreases from 0.367~s on one node to 0.098~s on four nodes, a $3.75\times$ speedup and 93.7\% efficiency; the full loop decreases from 0.395~s to 0.185~s, only a $2.13\times$ speedup. Figure~\ref{fig:weak} summarizes the phase breakdown for both weak-scaling experiments.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/weak_scaling.pdf}
+\caption{Weak scaling with 131{,}072 frames per GPU. Bars show compute, communication, and checkpoint I/O; the dashed line shows total loop time.}
+\label{fig:weak}
+\end{figure}
 
 \section{Analysis}
 \textbf{Compute.} The two large GEMMs perform about $4FKT\approx1.4\times10^{11}$ floating-point operations per iteration, and the smaller products add about 3\%. At 12.3~ms per iteration on one GPU, this is roughly 11~TFLOP/s, around 70\% of the V100's 15.7~TFLOP/s single-precision peak (our estimate from the flop count and measured time). The one-GPU baseline is therefore already efficient, and the near-linear compute speedup is not an artifact of a slow baseline. The slightly lower efficiency at two GPUs (94.6\%) is within the run-to-run variation we observed.
@@ -185,17 +192,17 @@ Weak scaling grows the problem with the number of GPUs while keeping 131{,}072 f
 
 \section{Validation}
 According to our run notes, we compared the iteration-30 $H$ checkpoints from the one-GPU and four-GPU real-music runs and found no NaNs, strictly non-negative $H$, and consistent results across rank counts. The checkpoints are not stored in the repository, and the code does not compute $\|V-WH\|_F$ per iteration, so this check is not reproduced here. Figure~\ref{fig:act} shows $\log(1+H)$ for the 64 components over the first 1{,}000 frames (about 23~s of Brahms). The activations are sparse and repeat in regular pulses, as expected for a rhythmic dance piece, and the pattern changes around frame 600. Figure~\ref{fig:recon} compares the first 400 frames of $V$ with $WH$. The reconstruction keeps the low-frequency energy and the broadband change near frame 300 but smooths out the thin harmonic lines and most high-frequency detail, which is expected with $K=64$ components for 2048 bins after 30 iterations from a fixed initialization.
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{figs/nmf_comparison.png}
+\caption{Original spectrogram $V$ (left) and reconstruction $WH$ (right), first 400 frames.}
+\label{fig:recon}
+\end{figure}
 \begin{figure}[t]
 \centering
 \includegraphics[width=\columnwidth]{figs/nmf_activations.png}
 \caption{Activations $H$ at iteration 30 (four V100 GPUs), first 1{,}000 frames.}
 \label{fig:act}
-\end{figure}
-\begin{figure}[t]
-\centering
-\includegraphics[width=\columnwidth]{figs/nmf_comparison.png}
-\caption{Original spectrogram $V$ (left) and reconstruction $WH$ (right), first 400 frames.}
-\label{fig:recon}
 \end{figure}
 
 \section{Conclusions and Future Work}

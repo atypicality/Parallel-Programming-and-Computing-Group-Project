@@ -17,6 +17,18 @@ rd_s=[0.509976,0.884277,0.660721,0.614213]; bw_s=[4.211,2.429,3.250,3.496]
 rd_r=[0.835424,1.038165,0.823672]; bw_r=[2.571,2.069,2.607]
 nvme_bw=3.217
 
+# Weak-scaling measurements from sample.txt.
+weak_gpu=[1,2,4,6]
+weak_comp_1n=[0.192913,0.193780,0.178334,0.175272]
+weak_comm_1n=[0.003603,0.007819,0.028975,0.030499]
+weak_write_1n=[0.016224,0.065283,0.105493,0.151855]
+weak_total_1n=[0.212743,0.266886,0.312805,0.357629]
+weak_nodes=[1,2,4]
+weak_comp_mn=[0.202090,0.181912,0.172860]
+weak_comm_mn=[0.003593,0.007976,0.039056]
+weak_write_mn=[0.014969,0.062562,0.065485]
+weak_total_mn=[0.220656,0.252453,0.277404]
+
 # Fig 1: strong-scaling speedup
 fig,ax=plt.subplots(figsize=(3.3,2.5))
 ax.plot([1,6],[1,6],"--",color=C["gray"],lw=1,label="Ideal")
@@ -63,4 +75,23 @@ a2.plot(g_s,[w*1000 for w in wr_s],"o-",color=C["blue"]); a2.plot(g_r,[w*1000 fo
 a2.plot([6],[62.108],"D",color=C["orange"])
 a2.set_xlabel("MPI ranks"); a2.set_ylabel("Write time, 2 checkpoints (ms)"); a2.set_xticks([1,2,4,6]); a2.set_ylim(0,100)
 fig.tight_layout(); fig.savefig("figs/io.pdf"); plt.close(fig)
+
+# Fig 5: weak scaling with compute, communication, and checkpoint I/O.
+fig,(a1,a2)=plt.subplots(1,2,figsize=(6.8,2.35),sharey=True)
+for ax,xvals,comp,comm,write,total,title,xlabel in [
+    (a1,weak_gpu,weak_comp_1n,weak_comm_1n,weak_write_1n,weak_total_1n,
+     "One node", "GPUs (MPI ranks)"),
+    (a2,weak_nodes,weak_comp_mn,weak_comm_mn,weak_write_mn,weak_total_mn,
+     "One GPU per node", "Nodes (GPUs)")]:
+    x=np.arange(len(xvals))
+    ax.bar(x,comp,color=C["blue"],label="Compute")
+    ax.bar(x,comm,bottom=comp,color=C["orange"],label="Comm")
+    ax.bar(x,write,bottom=np.add(comp,comm),color=C["green"],label="Checkpoint I/O")
+    ax.plot(x,total,"ko--",ms=3,lw=.8,label="Total loop")
+    ax.set_xticks(x); ax.set_xticklabels(xvals)
+    ax.set_xlabel(xlabel); ax.set_title(title)
+    ax.grid(axis="x",visible=False)
+a1.set_ylabel("Time per 30-iteration run (s)")
+a1.legend(frameon=False,fontsize=6.5,loc="upper left",ncol=2)
+fig.tight_layout(); fig.savefig("figs/weak_scaling.pdf"); plt.close(fig)
 print("ok")
