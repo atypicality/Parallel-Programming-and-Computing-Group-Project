@@ -45,7 +45,10 @@ static void generate_input(const char *path, int f, int t, int start, int local_
     MPI_File file;
     MPI_Datatype ftype;
     int sizes[2] = {f, t}, subsizes[2] = {f, local_t}, starts[2] = {0, start};
-    MPI_File_open(comm, path, MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &file);
+    if (MPI_File_open(comm, path, MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &file) != MPI_SUCCESS) {
+        fprintf(stderr, "MPI-IO error: could not create input file %s\\n", path);
+        MPI_Abort(comm, 1);
+    }
     MPI_Type_create_subarray(2, sizes, subsizes, starts, MPI_ORDER_C, MPI_FLOAT, &ftype);
     MPI_Type_commit(&ftype);
     MPI_File_set_size(file, (MPI_Offset)f * (MPI_Offset)t * (MPI_Offset)sizeof(float));
@@ -66,7 +69,10 @@ static void read_input(const char *path, float *v, int f, int t, int start, int 
     MPI_File file;
     MPI_Datatype ftype;
     int sizes[2] = {f, t}, subsizes[2] = {f, local_t}, starts[2] = {0, start};
-    MPI_File_open(comm, path, MPI_MODE_RDONLY, MPI_INFO_NULL, &file);
+    if (MPI_File_open(comm, path, MPI_MODE_RDONLY, MPI_INFO_NULL, &file) != MPI_SUCCESS) {
+        fprintf(stderr, "MPI-IO error: could not open input file %s\\n", path);
+        MPI_Abort(comm, 1);
+    }
     MPI_Type_create_subarray(2, sizes, subsizes, starts, MPI_ORDER_C, MPI_FLOAT, &ftype);
     MPI_Type_commit(&ftype);
     MPI_File_set_view(file, 0, MPI_FLOAT, ftype, "native", MPI_INFO_NULL);
@@ -82,7 +88,10 @@ static void write_checkpoint_h(const char *prefix, const float *h, int k, int t,
     MPI_File file;
     MPI_Datatype ftype;
     int sizes[2] = {k, t}, subsizes[2] = {k, local_t}, starts[2] = {0, start};
-    MPI_File_open(comm, filename, MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &file);
+    if (MPI_File_open(comm, filename, MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &file) != MPI_SUCCESS) {
+        fprintf(stderr, "MPI-IO error: could not create checkpoint %s\\n", filename);
+        MPI_Abort(comm, 1);
+    }
     MPI_Type_create_subarray(2, sizes, subsizes, starts, MPI_ORDER_C, MPI_FLOAT, &ftype);
     MPI_Type_commit(&ftype);
     MPI_File_set_size(file, (MPI_Offset)k * (MPI_Offset)t * (MPI_Offset)sizeof(float));
@@ -106,6 +115,10 @@ int main(int argc, char **argv) {
     MPI_Comm_rank(local_comm, &local_rank);
     int num_gpus = 0;
     CUDA_CHECK(cudaGetDeviceCount(&num_gpus));
+    if (num_gpus < 1) {
+        fprintf(stderr, "CUDA error: no visible GPU for MPI rank %d\\n", rank);
+        MPI_Abort(comm, 1);
+    }
     CUDA_CHECK(cudaSetDevice(local_rank % num_gpus));
     MPI_Comm_free(&local_comm);
 

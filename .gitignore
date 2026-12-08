@@ -57,3 +57,26 @@ dkms.conf
 *.bin
 *.wav
 !results/*.out
+# Local editor settings
+.vscode/
+
+# LaTeX build products and temporary validation logs
+report/main.pdf
+report/PCP_Group_Project_Report_preview.pdf
+report/*.aux
+report/*.log
+report/*.out
+report/*.fls
+report/*.fdb_latexmk
+report/*.synctex.gz
+report/*-build.txt
+report/last-build.txt
+
+# Locally compiled HPC executables
+program files/nmf_cpu
+program files/nmf_cuda
+
+# Benchmark outputs and large runtime artifacts
+results/*.out
+results/*.wav
+results/*.bin

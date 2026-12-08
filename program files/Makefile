@@ -16,4 +16,4 @@ nmf_cuda: nmf_cuda.cu clockcycle.h
 	$(NVCC) $(NVFLAGS) nmf_cuda.cu -o nmf_cuda $(CU_LIBS)
 
 clean:
-	rm -f nmf_cpu nmf_cuda *.bin
+	rm -f nmf_cpu nmf_cuda

@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 #SBATCH --job-name=nmf_bench
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=6
@@ -10,9 +11,14 @@
 module load spectrum-mpi
 module load cuda
 
+cd "$SLURM_SUBMIT_DIR/program files"
+make clean
+make
+
 SCRATCH_DIR="/gpfs/u/scratch/$(id -gn)/$(whoami)/nmf_data"
 NVME_DIR="/mnt/nvme/uid_${SLURM_JOB_UID}/job_${SLURM_JOB_ID}"
 mkdir -p "$SCRATCH_DIR"
+mkdir -p "$NVME_DIR"
 
 F=2048
 T_STRONG=262144   # ~2.1 GB (scale up to 1048576 for ~8.5 GB on multi-node)
